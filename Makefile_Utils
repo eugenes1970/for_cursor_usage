@@ -1,0 +1,64 @@
+#*******************************************************************************
+#                _   _ ____  _____   _   _ _   _ _     
+#               | \ | / ___|| ____| | | | | |_(_) |___ 
+#               |  \| \___ \|  _|   | | | | __| | / __|
+#               | |\  |___) | |___  | |_| | |_| | \__ \
+#               |_| \_|____/|_____|  \___/ \__|_|_|___/
+#
+#                Copyright 2020 Mellanox Technologies
+#                         All Rights Reserved.
+#
+#  $Author: odedh $
+#  $Revision: #2 $
+#  $Date: 2021/11/03 $
+#*******************************************************************************
+
+include Makefile.inc
+
+#
+#  Global Variable Definitions
+#                                                                             
+
+# The main program to compile
+
+all: SPcdsLibDebug SPgetHierMasters getHierInstances
+
+SPcdsLibDebug : cdsLibDebug.o globfunction.o SPcdsLibDebug.o 
+	@$(CC) $(CXXOPTS) $? -o $@ $(LDLIBS) $(LDFLAGS) $(COLOR_OUTPUT)
+	@echo -e "$(TS2_COLOR)Linking $@ complete!$(RESET)"; #//GREEN
+
+SPgetHierMasters : cdsLibDebug.o globfunction.o SPgetHierMasters.o 
+	@$(CC) $(CXXOPTS) $? -o $@ $(LDLIBS) $(LDFLAGS) $(COLOR_OUTPUT)
+	@echo -e "$(TS2_COLOR)Linking $@ complete!$(RESET)"; #//GREEN
+
+getHierInstances : cdsLibDebug.o globfunction.o getHierInstances.o 
+	@$(CC) $(CXXOPTS) $? -o $@ $(LDLIBS) $(LDFLAGS) $(COLOR_OUTPUT)
+	@echo -e "$(TS2_COLOR)Linking $@ complete!$(RESET)"; #//GREEN
+
+all: SPcdsLibDebug SPgetHierMasters getHierInstances
+
+%.o: %.cpp
+	@echo -e $< "$(TS2_COLOR)Being compiled to$(RESET)" $@; #//GREEN
+	$(CC) $(CXXOPTS) $(COMP) $(INCLUDE) $(CFLAGS) -c $< -o $@ 
+
+#   
+#  General Functionality
+#                                           
+
+help:
+	@echo ""
+	@echo "Usage:"
+	@echo "		make <prog name>"
+	@echo ""     
+	@echo -e "$(TS2_COLOR)Targets:$(RESET)"
+	@echo "		clean		remove all objects and compiled program to ensure correct compilation."
+	@echo ""
+	@echo -e "$(TS2_COLOR)Programs:$(RESET)"
+	@echo "		SPcdsLibDebug - read cds lib file and output its content"
+	@echo "		SPgetHierMasters - read design and output fullpaths of all views in hierarchy"
+	@echo ""
+
+clean:
+	@/bin/rm -rf *.o$(OBJS)
+	@/bin/rm -rf $(PROG)
+

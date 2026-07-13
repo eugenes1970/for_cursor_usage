@@ -1,0 +1,41 @@
+GCCHOME=/home/utils/gcc-5.3.0/
+OAHOME=/home/icmdepot/icm/proj/customenv/sw/oa/atf
+BOOSTHOME=/home/utils/boost-1.67.0
+#OALIBDIR=/usr/cad/cadence/IC/oa/atf/lib/linux_rhel30_gcc411_64/dbg
+OALIBDIR=$(OAHOME)/lib/linux_rhel30_gcc411_64/dbg
+OAINCDIR=$(OAHOME)/include/oa
+DA_LIBS=/usr/cad/mtl/da_libs_cpp14/release
+
+CXX=$(GCCHOME)/bin/g++
+
+CXXFLAGS+=-std=c++14 -O3
+CXXFLAGS+=\
+					-isystem $(OAINCDIR) \
+					-isystem $(BOOSTHOME)/include
+
+
+LDFLAGS=\
+				-L$(GCCHOME)/lib64 -Wl,--rpath,$(GCCHOME)/lib64\
+			 	-L$(OALIBDIR) -Wl,--rpath,$(OALIBDIR)\
+				-L$(DA_LIBS)/lib -Wl,--rpath,$(DA_LIBS)/lib
+
+LDLIBS=\
+			 -ldl \
+			 -lstdc++ \
+			 -loaCommon \
+			 -loaBase \
+			 -loaDesign \
+			 -loaTech \
+			 -loaPlugIn \
+			 -loaDM
+
+PROG=MHgetCsetsFromCell MHprepareForSnercGUIRun MHrbvMatchCheck
+all : $(PROG)
+
+MHgetCsetsFromCell : MHgetCsetsFromCell.o cdsLibDebug.o globfunction.o
+MHprepareForSnercGUIRun : MHprepareForSnercGUIRun.o cdsLibDebug.o globfunction.o
+MHrbvMatchCheck : MHrbvMatchCheck.o cdsLibDebug.o globfunction.o
+
+.PHONEY: clean
+clean:
+	$(RM) *.o $(PROG)

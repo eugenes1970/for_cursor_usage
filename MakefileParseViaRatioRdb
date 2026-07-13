@@ -1,0 +1,15 @@
+include Makefile.inc
+
+CXXFLAGS = $(CFLAGS) $(INCLUDE)
+
+# Build parse_via_ratio_rdb into nse/bin/ (parent of cpp/)
+BINDIR = ..
+PROG = $(BINDIR)/parse_via_ratio_rdb
+
+$(PROG): parse_via_ratio_rdb.o cdsLibDebug.o globfunction.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+parse_via_ratio_rdb: $(PROG)
+
+clean:
+	rm -f parse_via_ratio_rdb.o $(PROG)

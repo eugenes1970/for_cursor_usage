@@ -1,0 +1,18 @@
+include /home/icmdepot/icm/proj/customenv/dev/customfiles/nse/bin/cpp/Makefile.inc
+
+CXXFLAGS=$(CFLAGS) $(INCLUDE)
+
+# Build ESinsertContainers into nse/bin/ (parent of cpp/)
+BINDIR = ..
+PROG = $(BINDIR)/ESinsertContainers
+
+$(PROG): insertContainer.o cdsLibDebug.o globfunction.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+ESinsertContainers: $(PROG)
+
+.PHONY: all clean
+all: $(PROG)
+
+clean:
+	$(RM) $(OBJS)

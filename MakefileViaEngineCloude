@@ -1,0 +1,16 @@
+include Makefile.inc
+
+CXXFLAGS = $(CFLAGS) $(INCLUDE)
+
+# Build via_engine_cloude into nse/bin/ (parent of cpp/)
+BINDIR = ..
+PROG = $(BINDIR)/via_engine_cloude
+
+$(PROG): via_engine_cloude.o cdsLibDebug.o globfunction.o
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+via_engine_cloude: $(PROG)
+
+.PHONY: clean
+clean:
+	rm -f via_engine_cloude.o $(PROG)

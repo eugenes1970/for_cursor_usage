@@ -1,0 +1,18 @@
+include /home/scratch.eugenes_ec3e001/customenv_tlv/dev/customfiles/nse/bin/cpp/Makefile.inc
+
+CXXFLAGS=$(CFLAGS) $(INCLUDE)
+CXX = $(CC)
+
+# Build nv_get_labels into nse/bin/ (parent of cpp/)
+BINDIR = ..
+PROG = $(BINDIR)/nv_get_labels
+OBJS = nv_get_labels.o cdsLibDebug.o globfunction.o
+
+$(PROG): $(OBJS)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+.PHONY: all clean
+all: $(PROG)
+
+clean:
+	$(RM) $(OBJS)

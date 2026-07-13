@@ -1,0 +1,14 @@
+include Makefile.inc
+
+all: genHier
+
+genHier: genHier.o
+	@$(CC) $(CXXOPTS) $? -o $@ $(LDLIBS) $(LDFLAGS) $(COLOR_OUTPUT)
+	@echo -e "$(TS2_COLOR)Linking $@ complete!$(RESET)"
+
+%.o: %.cpp
+	@echo -e $< "$(TS2_COLOR)Being compiled to$(RESET)" $@
+	$(CC) $(CXXOPTS) $(COMP) $(INCLUDE) $(CFLAGS) -c $< -o $@
+
+clean:
+	@/bin/rm -rf genHier.o genHier

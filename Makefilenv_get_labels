@@ -1,0 +1,19 @@
+include /home/icmdepot/icm/proj/customenv/dev/customfiles/nse/bin/cpp/Makefile.inc
+
+CXXFLAGS=$(CFLAGS) $(INCLUDE)
+
+# Build nv_get_labels into nse/bin/ (parent of cpp/)
+BINDIR = ..
+PROG = $(BINDIR)/nv_get_labels
+OBJS = nv_get_labels.o cdsLibDebug.o globfunction.o
+
+$(PROG): $(OBJS)
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+nv_get_labels: $(PROG)
+
+.PHONY: all clean
+all: $(PROG)
+
+clean:
+	$(RM) $(OBJS)

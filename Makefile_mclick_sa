@@ -1,0 +1,31 @@
+# MCLICK C++ Placement Tools
+#   mclick_net_cost  - Standalone net cost calculator
+#   mclick_sa_engine - SA placement engine
+
+OA_INC      := /home/icmdepot/icm/proj/customenv/sw/oa/atf/include/oa
+OA_LIB_DIR  := /home/icmdepot/icm/proj/customenv/sw/oa/atf/lib/linux_rhel30_gcc411_64/dbg
+CC_STDLIB   := /home/utils/gcc-5.5.0/lib64
+CXX         := /home/utils/gcc-5.5.0/bin/g++
+JSONCPP_INC := /home/utils/jsoncpp-1.9.4/include
+JSONCPP_LIB := /home/utils/jsoncpp-1.9.4/lib64
+
+CXXFLAGS := -std=c++14 -O2 -fopenmp -Wall -isystem$(OA_INC) -isystem$(JSONCPP_INC)
+LDFLAGS  := -L$(OA_LIB_DIR) -Wl,-rpath,$(OA_LIB_DIR) \
+            -L$(CC_STDLIB) -Wl,--rpath,$(CC_STDLIB) \
+            -L$(JSONCPP_LIB) -Wl,-rpath,$(JSONCPP_LIB) \
+            -loaDesign -loaTech -loaDM -loaPlugIn -loaBase -loaCommon -ljsoncpp -lpthread -ldl -fopenmp
+
+HEADER := mclick_oa_utils.h
+
+.PHONY: all clean
+
+all: mclick_sa
+
+mclick_sa_engine: mclick_sa_engine.cpp $(HEADER)
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
+
+mclick_sa: mclick_sa.cpp $(HEADER)
+	$(CXX) $(CXXFLAGS) -o $@ $< $(LDFLAGS)
+
+clean:
+	rm -f mclick_net_cost mclick_sa_engine mclick_sa gmon.out
