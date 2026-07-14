@@ -1,12 +1,15 @@
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <ctime>
 #include <getopt.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <streambuf>
 #include <string>
 #include <utility>
@@ -41,6 +44,12 @@ struct TeeBuf : public streambuf {
 		if (b->sputc(c) == EOF)
 			return EOF;
 		return ch;
+	}
+
+	streamsize xsputn(const char *s, streamsize n) {
+		const streamsize wa = a->sputn(s, n);
+		const streamsize wb = b->sputn(s, n);
+		return min(wa, wb);
 	}
 
 	int sync() {
@@ -244,6 +253,7 @@ struct Bbox {
 ////////////////////////////////////////////////
 struct FilteredViaCut {
 	Bbox box;
+	string net;
 	double min_space_h_um;
 	double min_space_v_um;
 	double min_space_corner_um;
@@ -252,6 +262,16 @@ struct FilteredViaCut {
 
 
 typedef map<string, vector<FilteredViaCut> > ViaNetFilteredBuckets;
+
+
+////////////////////////////////////////////////
+//// PlacedViaRect — one successfully created via cut (viaName + net + µm bbox) for the added-vias .err dump.
+////////////////////////////////////////////////
+struct PlacedViaRect {
+	string via_name;
+	string net;
+	Bbox box;
+};
 
 
 ////////////////////////////////////////////////
@@ -486,7 +506,7 @@ getViaContainerTopBlock(oaDesign *generated_cvId, oaBlock *&viaContainer, oaUInt
 		try {
 			viaContainer = oaBlock::create(generated_cvId);
 		} catch (oaException &ex) {
-			(void)ex;
+			log << "-E- getViaContainerTopBlock: oaBlock::create failed: " << ex.getMsg() << "\n";
 			viaContainer = NULL;
 		}
 	}
@@ -821,16 +841,6 @@ applyViaSpacingFloors(const string &viaName, FilteredViaCut &cut)
 
 
 ////////////////////////////////////////////////
-//// umToDbu — convert microns to DBU (round-to-nearest).
-////////////////////////////////////////////////
-static inline oaCoord
-umToDbu(double um, oaUInt4 dbuPerUU)
-{
-	return static_cast<oaCoord>(llround(um * static_cast<double>(dbuPerUU)));
-}
-
-
-////////////////////////////////////////////////
 //// centerViaCutInIcvBox — center report cut in ICV um bbox; fill µm corners and DBU coords.
 ////////////////////////////////////////////////
 static void
@@ -848,10 +858,10 @@ centerViaCutInIcvBox(double x1, double y1, double x2, double y2,
 	viaY_ll = viaCenterY - viaHeightUm * 0.5;
 	viaY_ur = viaCenterY + viaHeightUm * 0.5;
 
-	viaX_ll_dbu = umToDbu(viaX_ll, dbuPerUU);
-	viaX_ur_dbu = umToDbu(viaX_ur, dbuPerUU);
-	viaY_ll_dbu = umToDbu(viaY_ll, dbuPerUU);
-	viaY_ur_dbu = umToDbu(viaY_ur, dbuPerUU);
+	viaX_ll_dbu = static_cast<oaCoord>(llround(viaX_ll * static_cast<double>(dbuPerUU)));
+	viaX_ur_dbu = static_cast<oaCoord>(llround(viaX_ur * static_cast<double>(dbuPerUU)));
+	viaY_ll_dbu = static_cast<oaCoord>(llround(viaY_ll * static_cast<double>(dbuPerUU)));
+	viaY_ur_dbu = static_cast<oaCoord>(llround(viaY_ur * static_cast<double>(dbuPerUU)));
 }
 
 
@@ -870,96 +880,15 @@ openOaDesignWrite(const oaScalarName &libOaName, const oaScalarName &cellOaName,
 	try {
 		d = oaDesign::open(libOaName, cellOaName, viewOaName, maskLayoutVt, 'w');
 	} catch (oaCompatibilityError &ex) {
-		(void)ex;
+		cerr << "-W- openOaDesignWrite: compatibility error: " << ex.getMsg() << "\n";
 		d = NULL;
 	} catch (oaException &excp) {
-		(void)excp;
+		cerr << "-W- openOaDesignWrite: OA exception: " << excp.getMsg() << "\n";
 		d = NULL;
 	}
 	return d;
 }
 
-
-////////////////////////////////////////////////
-//// openOaDesignRead — oaDesign::open in read mode; NULL on compatibility/OA exception.
-////////////////////////////////////////////////
-static oaDesign *
-openOaDesignRead(const oaScalarName &libOaName, const oaScalarName &cellOaName, const oaScalarName &viewOaName, oaViewType *maskLayoutVt)
-{
-	oaDesign *d = NULL;
-	try {
-		d = oaDesign::open(libOaName, cellOaName, viewOaName, maskLayoutVt, 'r');
-	} catch (oaCompatibilityError &ex) {
-		(void)ex;
-		d = NULL;
-	} catch (oaException &excp) {
-		(void)excp;
-		d = NULL;
-	}
-	return d;
-}
-
-
-////////////////////////////////////////////////
-//// collectExistingViaRectsFromTopCell — pre-placed via drawing rects on top cell (fixed obstacles).
-////////////////////////////////////////////////
-static void
-collectExistingViaRectsFromTopCell(const string &libName, const string &cellName, oaLayerNum layerNum, oaPurposeNum purposeNum, oaUInt4 dbuPerUU, vector<Bbox> &outBoxes, ostream &log)
-{
-	outBoxes.clear();
-
-	if (dbuPerUU == 0) {
-		log << "-W- collectExistingViaRectsFromTopCell: dbuPerUU=0, skipping (cannot convert DBU to um)\n\n";
-		return;
-	}
-
-	oaNativeNS oaNs;
-	oaScalarName libOaName(oaNs, libName.c_str());
-	oaScalarName cellOaName(oaNs, cellName.c_str());
-	oaScalarName viewOaName(oaNs, "layout");
-	oaViewType *maskLayoutVt = oaViewType::get(oaReservedViewType(oacMaskLayout));
-
-	oaDesign *design = openOaDesignRead(libOaName, cellOaName, viewOaName, maskLayoutVt);
-	if (!design) {
-		log << "-W- collectExistingViaRectsFromTopCell: cannot open " << libName << "/" << cellName << "/layout (read)\n\n";
-		return;
-	}
-
-	oaBlock *block = design->getTopBlock();
-	if (!block) {
-		design->close();
-		return;
-	}
-
-	const double dbu = static_cast<double>(dbuPerUU);
-	size_t count = 0;
-
-	oaIter<oaShape> shapeIter(block->getShapes());
-	while (oaShape *shape = shapeIter.getNext()) {
-		if (shape->getType() != oacRectType)
-			continue;
-
-		oaRect *rect = static_cast<oaRect *>(shape);
-		if (rect->getLayerNum() != layerNum || rect->getPurposeNum() != purposeNum)
-			continue;
-
-		oaBox b;
-		rect->getBBox(b);
-
-		Bbox um;
-		um.llx = static_cast<double>(b.left()) / dbu;
-		um.lly = static_cast<double>(b.bottom()) / dbu;
-		um.urx = static_cast<double>(b.right()) / dbu;
-		um.ury = static_cast<double>(b.top()) / dbu;
-		outBoxes.push_back(um);
-		count++;
-	}
-
-	design->close();
-
-	log << "-I- collectExistingViaRectsFromTopCell: " << count
-	    << " existing via rects on top cell " << cellName << "\n\n";
-}
 
 
 
@@ -1003,16 +932,6 @@ orientedSpacingReqDxDy(const FilteredViaCut &a, const FilteredViaCut &b, const B
 
 
 ////////////////////////////////////////////////
-//// gapMeetsReq — true when gap + tolerance satisfies the required spacing.
-////////////////////////////////////////////////
-static inline bool
-gapMeetsReq(double gap, double req)
-{
-	return gap + VIA_SPACING_GAP_TOL_UM >= req;
-}
-
-
-////////////////////////////////////////////////
 //// viaCutPairDirectionalSpacingOk — Step 5: H/V/corner by neighbor geometry (edge gaps dx/dy).
 ////////////////////////////////////////////////
 static bool
@@ -1032,39 +951,71 @@ viaCutPairDirectionalSpacingOk(const FilteredViaCut &a, const FilteredViaCut &b)
 		double reqDy = 0.0;
 		orientedSpacingReqDxDy(a, b, a.box, reqDx, reqDy);
 		if (dy < VIA_SPACING_GAP_TOL_UM)
-			return gapMeetsReq(dx, reqDx);
+			return dx + VIA_SPACING_GAP_TOL_UM >= reqDx;
 		if (dx < VIA_SPACING_GAP_TOL_UM)
-			return gapMeetsReq(dy, reqDy);
-		// Diagonal: use corner distance (actual DRC rule), not AND of both axes.
+			return dy + VIA_SPACING_GAP_TOL_UM >= reqDy;
+
 		const double reqCorner = max(a.min_space_corner_um, b.min_space_corner_um);
-		return gapMeetsReq(sqrt(dx * dx + dy * dy), reqCorner);
+		const double reqCornerFloor = max(reqCorner, BV0_MIN_SPACE_HV_UM);
+		const double gap = sqrt(dx * dx + dy * dy);
+		return gap + VIA_SPACING_GAP_TOL_UM >= reqCornerFloor;
 	}
 
 	if (dy < VIA_SPACING_GAP_TOL_UM) {
 		const double req = max(a.min_space_h_um, b.min_space_h_um);
-		return gapMeetsReq(dx, req);
+		return dx + VIA_SPACING_GAP_TOL_UM >= req;
 	}
 
 	if (dx < VIA_SPACING_GAP_TOL_UM) {
 		const double req = max(a.min_space_v_um, b.min_space_v_um);
-		return gapMeetsReq(dy, req);
+		return dy + VIA_SPACING_GAP_TOL_UM >= req;
 	}
 
 	const double req = max(a.min_space_corner_um, b.min_space_corner_um);
 	const double gap = sqrt(dx * dx + dy * dy);
-	return gapMeetsReq(gap, req);
+	return gap + VIA_SPACING_GAP_TOL_UM >= req;
 }
 
 
 ////////////////////////////////////////////////
-//// viaCutDirectionalSpacingOkFixed — candidate vs pre-existing bbox (no cut-class row): use candidate max.
+//// viaCutDirectionalSpacingOkFixed — candidate vs pre-existing ICV bbox (top-level, no transform).
+//// For bv0 vs existing_bv0: axis-aligned OGD/PGD; diagonal uses corner gap (not strict AND),
+//// matching ICV waiver cluster — strict AND vs every existing shape blocked all MC_S_33 sites.
 ////////////////////////////////////////////////
 static bool
 viaCutDirectionalSpacingOkFixed(const FilteredViaCut &viaCut, const Bbox &fixed)
 {
-	FilteredViaCut fixedCut = viaCut;
-	fixedCut.box = fixed;
-	return viaCutPairDirectionalSpacingOk(viaCut, fixedCut);
+	double dx = 0.0;
+	double dy = 0.0;
+	bboxEdgeGapsUm(viaCut.box, fixed, dx, dy);
+
+	if (dx < VIA_SPACING_GAP_TOL_UM && dy < VIA_SPACING_GAP_TOL_UM)
+		return false;
+
+	if (viaCut.min_spacing_um + 1e-9 >= BV0_MIN_SPACE_HV_UM) {
+		double reqDx = 0.0;
+		double reqDy = 0.0;
+		orientedSpacingReqDxDy(viaCut, viaCut, viaCut.box, reqDx, reqDy);
+
+		if (dy < VIA_SPACING_GAP_TOL_UM)
+			return dx + VIA_SPACING_GAP_TOL_UM >= reqDx;
+
+		if (dx < VIA_SPACING_GAP_TOL_UM)
+			return dy + VIA_SPACING_GAP_TOL_UM >= reqDy;
+
+		const double reqCorner = max(viaCut.min_space_corner_um, BV0_MIN_SPACE_HV_UM);
+		const double gap = sqrt(dx * dx + dy * dy);
+		return gap + VIA_SPACING_GAP_TOL_UM >= reqCorner;
+	}
+
+	if (dy < VIA_SPACING_GAP_TOL_UM)
+		return dx + VIA_SPACING_GAP_TOL_UM >= viaCut.min_spacing_um;
+
+	if (dx < VIA_SPACING_GAP_TOL_UM)
+		return dy + VIA_SPACING_GAP_TOL_UM >= viaCut.min_spacing_um;
+
+	const double gap = sqrt(dx * dx + dy * dy);
+	return gap + VIA_SPACING_GAP_TOL_UM >= viaCut.min_spacing_um;
 }
 
 
@@ -1244,7 +1195,7 @@ filterViaNetCandidatesByCutClassSpacing(const vector<ViaCutClassRow> &cutClassRo
 			}
 
 			double minSpacingUm = -1.0;
-			FilteredViaCut filteredCut = {};
+			FilteredViaCut filteredCut;
 			if (lookupCutClassDirectionalSpacing(*matchedRow, filteredCut, log) != 0) {
 				skippedCount++;
 				continue;
@@ -1259,6 +1210,7 @@ filterViaNetCandidatesByCutClassSpacing(const vector<ViaCutClassRow> &cutClassRo
 			                     viaX_ll, viaX_ur, viaY_ll, viaY_ur,
 			                     viaX_ll_dbu, viaX_ur_dbu, viaY_ll_dbu, viaY_ur_dbu);
 
+			filteredCut.net = netIt->first;
 			filteredCut.box = Bbox{viaX_ll, viaY_ll, viaX_ur, viaY_ur};
 			cuts.push_back(filteredCut);
 			keptCount++;
@@ -1283,9 +1235,7 @@ filterViaNetCandidatesByCutClassSpacing(const vector<ViaCutClassRow> &cutClassRo
 }
 
 
-////////////////////////////////////////////////
-//// buildNetOrderForWaterFill — --nets order for nets that have candidates (ICV nets match configuredNets).
-////////////////////////////////////////////////
+
 static void
 buildNetOrderForWaterFill(const vector<string> &configuredNets, const ViaNetFilteredBuckets &candidatesByNet, vector<string> &netOrder)
 {
@@ -1314,205 +1264,14 @@ struct ViaColumn {
 };
 
 
-////////////////////////////////////////////////
-//// viaColumnKey — quantized center-x key for a cut (shared by column build and the fill-loop guard).
-////////////////////////////////////////////////
-static long
-viaColumnKey(const Bbox &box)
-{
-	const double cx = (box.llx + box.urx) * 0.5;
-	return static_cast<long>(llround(cx / VIA_COLUMN_QUANTUM_UM));
-}
 
 
 
 
 
-////////////////////////////////////////////////
-//// buildViaColumnsFiltered — buildViaColumns for post-cut-class FilteredViaCut buckets.
-////////////////////////////////////////////////
-static void
-buildViaColumnsFiltered(const vector<string> &netOrder, const ViaNetFilteredBuckets &candidatesByNet, vector<ViaColumn> &columns, size_t &totalCandidates)
-{
-	columns.clear();
-	totalCandidates = 0;
-
-	for (size_t n = 0; n < netOrder.size(); ++n) {
-		const vector<FilteredViaCut> &cands = candidatesByNet.at(netOrder[n]);
-		totalCandidates += cands.size();
-
-		map<long, size_t> countByKey;
-		for (size_t i = 0; i < cands.size(); ++i)
-			countByKey[viaColumnKey(cands[i].box)]++;
-
-		for (map<long, size_t>::const_iterator it = countByKey.begin(); it != countByKey.end(); ++it) {
-			ViaColumn col;
-			col.key = it->first;
-			col.x = static_cast<double>(it->first) * VIA_COLUMN_QUANTUM_UM;
-			col.net = netOrder[n];
-			col.count = it->second;
-			columns.push_back(col);
-		}
-	}
-}
-
-
-////////////////////////////////////////////////
-//// sortViaColumnsByX — stable insertion sort of columns left-to-right by key (tiny column count).
-////////////////////////////////////////////////
-static void
-sortViaColumnsByX(vector<ViaColumn> &columns)
-{
-	for (size_t i = 1; i < columns.size(); ++i) {
-		ViaColumn cur = columns[i];
-		size_t j = i;
-		while (j > 0 && columns[j - 1].key > cur.key) {
-			columns[j] = columns[j - 1];
-			--j;
-		}
-		columns[j] = cur;
-	}
-}
 
 
 
-////////////////////////////////////////////////
-//// viaColumnMinCenterGapUm — minimum center-to-center x for same-row cuts (edge gap >= reqH).
-////////////////////////////////////////////////
-static double
-viaColumnMinCenterGapUm(const FilteredViaCut &spacingRep, const Bbox &cutBox)
-{
-	const double cutW = cutBox.urx - cutBox.llx;
-	if (cutW <= 0.0)
-		return 0.0;
-
-	double reqDx = 0.0;
-	double reqDy = 0.0;
-	orientedSpacingReqDxDy(spacingRep, spacingRep, cutBox, reqDx, reqDy);
-	(void)reqDy;
-
-	return cutW + reqDx;
-}
-
-
-////////////////////////////////////////////////
-//// viaColumnSwitchDeadband — placed-via imbalance allowed before switching nets, as
-//// VIA_FILL_BAND_COLUMNS columns worth of vias. Larger = fewer net switches = higher total fill
-//// (each switch costs one column on the column path), at the cost of coarser GND/VDD interleaving.
-////////////////////////////////////////////////
-static size_t
-viaColumnSwitchDeadband(size_t totalCandidates, size_t numColumns)
-{
-	const size_t VIA_FILL_BAND_COLUMNS = 20;
-
-	if (numColumns == 0)
-		return 1;
-
-	const size_t avgColVias = (totalCandidates + numColumns / 2) / numColumns;
-	const size_t deadband = avgColVias * VIA_FILL_BAND_COLUMNS;
-
-	return (deadband < 1) ? 1 : deadband;
-}
-
-
-////////////////////////////////////////////////
-//// selectFillableColumnKeys — greedy left-to-right pick of non-adjacent columns; a contested column
-//// goes to the lagging net (weighted by column size) once it falls behind by more than deadband.
-////////////////////////////////////////////////
-static void
-selectFillableColumnKeys(const vector<ViaColumn> &columns, double colMinGap, size_t switchDeadbandVias, set<long> &fillableKeys)
-{
-	map<string, size_t> ownedVias;
-	double lastFilledX = -1e30;
-
-	for (size_t i = 0; i < columns.size(); ) {
-		if (columns[i].x - lastFilledX < colMinGap) {
-			++i;
-			continue;
-		}
-
-		size_t pick = i;
-		if (i + 1 < columns.size()
-		    && (columns[i + 1].x - columns[i].x) < colMinGap
-		    && columns[i + 1].net != columns[i].net
-		    && (columns[i + 1].x - lastFilledX) >= colMinGap
-		    && ownedVias[columns[i].net] >= ownedVias[columns[i + 1].net] + switchDeadbandVias) {
-			pick = i + 1;
-		}
-
-		fillableKeys.insert(columns[pick].key);
-		ownedVias[columns[pick].net] += columns[pick].count;
-		lastFilledX = columns[pick].x;
-		i = pick + 1;
-	}
-}
-
-
-
-////////////////////////////////////////////////
-//// selectFillableViaColumnsFiltered — spacing-aware column pre-pass for filtered cut buckets.
-////////////////////////////////////////////////
-static void
-selectFillableViaColumnsFiltered(const vector<string> &netOrder, const ViaNetFilteredBuckets &candidatesByNet,
-                                 const FilteredViaCut &spacingRep, const Bbox &cutBox, set<long> &fillableKeys)
-{
-	fillableKeys.clear();
-
-	vector<ViaColumn> columns;
-	size_t totalCandidates = 0;
-	buildViaColumnsFiltered(netOrder, candidatesByNet, columns, totalCandidates);
-
-	if (columns.empty())
-		return;
-
-	sortViaColumnsByX(columns);
-
-	const double colMinGap = viaColumnMinCenterGapUm(spacingRep, cutBox);
-
-	if (netOrder.size() < 2) {
-		const size_t switchDeadbandVias = viaColumnSwitchDeadband(totalCandidates, columns.size());
-		selectFillableColumnKeys(columns, colMinGap, switchDeadbandVias, fillableKeys);
-		return;
-	}
-
-	// Multi-net: build per-net sorted column lists, then interleave by alternating nets.
-	// This ensures each net gets roughly equal columns and adjacent placed columns belong
-	// to different nets, so the backstop spacing check sees no same-row cross-net conflicts.
-	vector<vector<ViaColumn> > perNet(netOrder.size());
-	for (size_t i = 0; i < columns.size(); ++i) {
-		for (size_t n = 0; n < netOrder.size(); ++n) {
-			if (columns[i].net == netOrder[n]) {
-				perNet[n].push_back(columns[i]);
-				break;
-			}
-		}
-	}
-
-	// Two-pointer merge: alternate nets, always picking the first column of the current net
-	// that is >= colMinGap from lastFilledX.
-	vector<size_t> idx(netOrder.size(), 0);
-	double lastFilledX = -1e30;
-	size_t nextNet = 0;
-	bool progress = true;
-	while (progress) {
-		progress = false;
-		// Try each net in round-robin starting from nextNet
-		for (size_t attempt = 0; attempt < netOrder.size(); ++attempt) {
-			size_t n = (nextNet + attempt) % netOrder.size();
-			// Advance past columns too close to lastFilledX
-			while (idx[n] < perNet[n].size() && perNet[n][idx[n]].x - lastFilledX < colMinGap)
-				++idx[n];
-			if (idx[n] >= perNet[n].size())
-				continue;
-			fillableKeys.insert(perNet[n][idx[n]].key);
-			lastFilledX = perNet[n][idx[n]].x;
-			++idx[n];
-			nextNet = (n + 1) % netOrder.size();
-			progress = true;
-			break;
-		}
-	}
-}
 
 
 ////////////////////////////////////////////////
@@ -1524,367 +1283,179 @@ struct NetBox {
 };
 
 
-////////////////////////////////////////////////
-//// bboxLessByY — order cuts by center-y (used to assign per-column row ordinals).
-////////////////////////////////////////////////
-static bool
-bboxLessByY(const Bbox &a, const Bbox &b)
-{
-	return (a.lly + a.ury) < (b.lly + b.ury);
-}
-
-
-static bool
-filteredViaCutLessByY(const FilteredViaCut &a, const FilteredViaCut &b)
-{
-	return bboxLessByY(a.box, b.box);
-}
 
 
 ////////////////////////////////////////////////
-//// netBoxLessByYThenX — row-major order: center-y then center-x.
+//// filteredViaCutLessByXThenY — column-major order: center-x then center-y. Processing candidates
+//// column-by-column (instead of row-by-row) ensures every via column receives a staggered set of
+//// cuts, so no whole column is skipped by the checkerboard mutual-exclusion.
 ////////////////////////////////////////////////
 static bool
-netBoxLessByYThenX(const NetBox &a, const NetBox &b)
+filteredViaCutLessByXThenY(const FilteredViaCut &a, const FilteredViaCut &b)
 {
-	const double ay = (a.cut.box.lly + a.cut.box.ury) * 0.5;
-	const double by = (b.cut.box.lly + b.cut.box.ury) * 0.5;
-	if (ay < by - 1e-9)
+	const double ax = (a.box.llx + a.box.urx) * 0.5;
+	const double bx = (b.box.llx + b.box.urx) * 0.5;
+	if (ax < bx - 1e-9)
 		return true;
-	if (ay > by + 1e-9)
+	if (ax > bx + 1e-9)
 		return false;
 
-	const double ax = (a.cut.box.llx + a.cut.box.urx) * 0.5;
-	const double bx = (b.cut.box.llx + b.cut.box.urx) * 0.5;
-	return ax < bx;
+	const double ay = (a.box.lly + a.box.ury) * 0.5;
+	const double by = (b.box.lly + b.box.ury) * 0.5;
+	return ay < by;
 }
 
 
 ////////////////////////////////////////////////
-//// minPhaseIndexGap — minimum row-index separation between two net phases at a given stride.
+//// VIA_FILL_TILE_WIDTH_UM / VIA_FILL_TILE_HEIGHT_UM — size (µm) of the 2D tile over which GND/VDD
+//// placement is balanced. Balancing per tile keeps each net evenly spread in both X and Y so no
+//// tile is hogged by one net (which otherwise forms solid blocks that shut the other net out via
+//// the 0.172µm checkerboard conflict). Smaller tiles = more homogeneous (typically fewer total).
 ////////////////////////////////////////////////
-static size_t
-minPhaseIndexGap(size_t phaseA, size_t phaseB, size_t stride)
-{
-	if (stride == 0)
-		return 0;
-
-	if (phaseA == phaseB)
-		return 0;
-
-	const size_t forward = (phaseB + stride - phaseA) % stride;
-	const size_t backward = (phaseA + stride - phaseB) % stride;
-	const size_t d = min(forward, backward);
-
-	return (d == 0) ? stride : d;
-}
+static const double VIA_FILL_TILE_WIDTH_UM = 2.0;
+static const double VIA_FILL_TILE_HEIGHT_UM = 2.0;
 
 
 ////////////////////////////////////////////////
-//// estimateRowPitchUm — minimum center-y step between consecutive cuts in any column.
-////////////////////////////////////////////////
-static double
-estimateRowPitchUm(const ViaNetFilteredBuckets &candidatesByNet)
-{
-	double minPitch = 0.0;
-
-	for (ViaNetFilteredBuckets::const_iterator netIt = candidatesByNet.begin(); netIt != candidatesByNet.end(); ++netIt) {
-		map<long, vector<FilteredViaCut> > byColumn;
-
-		for (size_t i = 0; i < netIt->second.size(); ++i)
-			byColumn[viaColumnKey(netIt->second[i].box)].push_back(netIt->second[i]);
-
-		for (map<long, vector<FilteredViaCut> >::iterator colIt = byColumn.begin(); colIt != byColumn.end(); ++colIt) {
-			sort(colIt->second.begin(), colIt->second.end(), filteredViaCutLessByY);
-
-			for (size_t r = 1; r < colIt->second.size(); ++r) {
-				const double cy0 = (colIt->second[r - 1].box.lly + colIt->second[r - 1].box.ury) * 0.5;
-				const double cy1 = (colIt->second[r].box.lly + colIt->second[r].box.ury) * 0.5;
-				const double pitch = cy1 - cy0;
-
-				if (pitch > VIA_SPACING_GAP_TOL_UM && (minPitch == 0.0 || pitch < minPitch))
-					minPitch = pitch;
-			}
-		}
-	}
-
-	return minPitch;
-}
-
-
-////////////////////////////////////////////////
-//// estimateColumnPitchUm — minimum center-x step between distinct candidate columns.
-////////////////////////////////////////////////
-static double
-estimateColumnPitchUm(const ViaNetFilteredBuckets &candidatesByNet)
-{
-	vector<double> centers;
-
-	for (ViaNetFilteredBuckets::const_iterator netIt = candidatesByNet.begin(); netIt != candidatesByNet.end(); ++netIt) {
-		for (size_t i = 0; i < netIt->second.size(); ++i) {
-			const Bbox &box = netIt->second[i].box;
-			centers.push_back((box.llx + box.urx) * 0.5);
-		}
-	}
-
-	if (centers.size() < 2)
-		return 0.0;
-
-	sort(centers.begin(), centers.end());
-
-	double minPitch = 0.0;
-	for (size_t i = 1; i < centers.size(); ++i) {
-		const double pitch = centers[i] - centers[i - 1];
-
-		if (pitch > VIA_SPACING_GAP_TOL_UM && (minPitch == 0.0 || pitch < minPitch))
-			minPitch = pitch;
-	}
-
-	return minPitch;
-}
-
-
-////////////////////////////////////////////////
-//// conservativeSpacingRep — max H/V/corner across all filtered candidates (stride pre-check).
-////////////////////////////////////////////////
-static FilteredViaCut
-conservativeSpacingRep(const ViaNetFilteredBuckets &candidatesByNet)
-{
-	FilteredViaCut rep;
-	rep.min_space_h_um = 0.0;
-	rep.min_space_v_um = 0.0;
-	rep.min_space_corner_um = 0.0;
-	rep.min_spacing_um = 0.0;
-
-	for (ViaNetFilteredBuckets::const_iterator netIt = candidatesByNet.begin(); netIt != candidatesByNet.end(); ++netIt) {
-		for (size_t i = 0; i < netIt->second.size(); ++i) {
-			const FilteredViaCut &cut = netIt->second[i];
-
-			rep.min_space_h_um = max(rep.min_space_h_um, cut.min_space_h_um);
-			rep.min_space_v_um = max(rep.min_space_v_um, cut.min_space_v_um);
-			rep.min_space_corner_um = max(rep.min_space_corner_um, cut.min_space_corner_um);
-			rep.min_spacing_um = max(rep.min_spacing_um, cut.min_spacing_um);
-		}
-	}
-
-	return rep;
-}
-
-
-////////////////////////////////////////////////
-//// representativeCutBoxUm — median-ish cut size from first non-empty candidate bucket.
-////////////////////////////////////////////////
-static Bbox
-representativeCutBoxUm(const ViaNetFilteredBuckets &candidatesByNet)
-{
-	for (ViaNetFilteredBuckets::const_iterator netIt = candidatesByNet.begin(); netIt != candidatesByNet.end(); ++netIt) {
-		if (!netIt->second.empty())
-			return netIt->second.front().box;
-	}
-
-	return Bbox{0.0, 0.0, 0.0, 0.0};
-}
-
-
-////////////////////////////////////////////////
-//// stridePassesAdjacentColumnCheck — synthetic adjacent-column pair at row phase offset.
-////////////////////////////////////////////////
-static bool
-stridePassesAdjacentColumnCheck(size_t phaseA, size_t phaseB, size_t stride, double rowPitch, double colPitch,
-                                const FilteredViaCut &spacingRep, const Bbox &cutBox)
-{
-	const double cutW = cutBox.urx - cutBox.llx;
-	const double cutH = cutBox.ury - cutBox.lly;
-
-	if (cutW <= 0.0 || cutH <= 0.0 || rowPitch <= 0.0 || colPitch <= 0.0)
-		return true;
-
-	const size_t rowGap = minPhaseIndexGap(phaseA, phaseB, stride);
-	const double dyAlign = rowGap * rowPitch;
-
-	FilteredViaCut cutA = spacingRep;
-	cutA.box = Bbox{0.0, 0.0, cutW, cutH};
-
-	FilteredViaCut cutB = spacingRep;
-	cutB.box = Bbox{colPitch, dyAlign, colPitch + cutW, dyAlign + cutH};
-
-	if (dyAlign < VIA_SPACING_GAP_TOL_UM) {
-		const double edgeGapH = colPitch - cutW;
-		double reqDx = 0.0;
-		double reqDy = 0.0;
-		orientedSpacingReqDxDy(spacingRep, spacingRep, cutBox, reqDx, reqDy);
-		(void)reqDy;
-		return gapMeetsReq(edgeGapH, reqDx);
-	}
-
-	return viaCutPairDirectionalSpacingOk(cutA, cutB);
-}
-
-
-////////////////////////////////////////////////
-//// minRowStrideForPitch — consecutive kept rows must satisfy center-y gap >= cutH + reqV.
-////////////////////////////////////////////////
-static size_t
-minRowStrideForPitch(double rowPitch, const Bbox &cutBox, const FilteredViaCut &spacingRep)
-{
-	const double cutH = cutBox.ury - cutBox.lly;
-	if (rowPitch <= 0.0 || cutH <= 0.0)
-		return 1;
-
-	double reqDx = 0.0;
-	double reqDy = 0.0;
-	orientedSpacingReqDxDy(spacingRep, spacingRep, cutBox, reqDx, reqDy);
-	(void)reqDx;
-
-	const double minCenterGap = cutH + reqDy;
-	const size_t stride = static_cast<size_t>(max(0.0, ceil(minCenterGap / rowPitch) - 1e-9));
-
-	return (stride < 1) ? 1 : stride;
-}
-
-
-////////////////////////////////////////////////
-//// deriveViaRowStride — Step 5: smallest stride where staggered adjacent-column pairs pass directional spacing.
-////////////////////////////////////////////////
-static size_t
-deriveViaRowStride(const vector<string> &netOrder, const ViaNetFilteredBuckets &candidatesByNet, ostream &log)
-{
-	const size_t MAX_STRIDE = 8;
-	const size_t numNets = netOrder.size();
-
-	const double rowPitch = estimateRowPitchUm(candidatesByNet);
-	const double colPitch = estimateColumnPitchUm(candidatesByNet);
-	const FilteredViaCut spacingRep = conservativeSpacingRep(candidatesByNet);
-	const Bbox cutBox = representativeCutBoxUm(candidatesByNet);
-
-	const size_t minStrideFromPitch = minRowStrideForPitch(rowPitch, cutBox, spacingRep);
-
-	if (numNets < 2 || rowPitch <= 0.0 || colPitch <= 0.0) {
-		log << "-I- deriveViaRowStride: stride=" << minStrideFromPitch
-		    << " (single-net or pitch unknown; rowPitch="
-		    << fixed << setprecision(4) << rowPitch << " colPitch=" << colPitch
-		    << " minFromPitch=" << minStrideFromPitch << ")\n\n";
-		return minStrideFromPitch;
-	}
-
-	for (size_t stride = minStrideFromPitch; stride <= MAX_STRIDE; ++stride) {
-		bool ok = true;
-
-		for (size_t na = 0; na < numNets && ok; ++na) {
-			for (size_t nb = na + 1; nb < numNets && ok; ++nb) {
-				const size_t phaseA = na % stride;
-				const size_t phaseB = nb % stride;
-
-				if (!stridePassesAdjacentColumnCheck(phaseA, phaseB, stride, rowPitch, colPitch, spacingRep, cutBox))
-					ok = false;
-			}
-		}
-
-		if (ok) {
-			log << "-I- deriveViaRowStride: stride=" << stride << " rowPitchUm=" << fixed << setprecision(4)
-			    << rowPitch << " colPitchUm=" << colPitch << " (directional H/V/corner pre-check)\n\n";
-			return stride;
-		}
-	}
-
-	log << "-W- deriveViaRowStride: no stride <= " << MAX_STRIDE
-	    << " passed adjacent-column check; using stride=" << minStrideFromPitch
-	    << " rowPitchUm=" << fixed << setprecision(4) << rowPitch << " colPitchUm=" << colPitch << "\n\n";
-	return minStrideFromPitch;
-}
-
-
-////////////////////////////////////////////////
-//// waterFillSparseFilterByNet — staggered via-density fill. Candidate cuts conflict horizontally,
-//// vertically AND diagonally (all king-move neighbors < minSpace), so a full or every-other-row fill
-//// in one column blocks the adjacent different-net column entirely (whole-column gaps). Within each
-//// net's column (cuts sorted by y) keep every stride-th row, phased per net
-//// (net i keeps rows where ordinal % stride == i % stride). Stride is derived from grid pitch
-//// and directional H/V/corner spacing (Step 5), not hardcoded.
-//// filteredViaCutSpacingOk is the legality backstop. keptOut is flat; placedByNet per-net counts.
+//// applyColumnRowStride — keep every `stride`-th cut per column (grouped by exact center-x), sorted
+//// by center-y. Column phase is staggered by column rank so neighboring columns interleave in Y.
 ////////////////////////////////////////////////
 static void
-waterFillSparseFilterByNet(const vector<string> &netOrder, const ViaNetFilteredBuckets &candidatesByNet, const vector<Bbox> &fixedViaObstacles, vector<FilteredViaCut> &keptOut, map<string, size_t> &placedByNet, ostream &log)
+applyColumnRowStride(vector<FilteredViaCut> &cands, size_t stride)
 {
-	const FilteredViaCut spacingRep = conservativeSpacingRep(candidatesByNet);
-	const Bbox cutBox = representativeCutBoxUm(candidatesByNet);
+	if (stride <= 1)
+		return;
 
-	set<long> fillableColumnKeys;
-	selectFillableViaColumnsFiltered(netOrder, candidatesByNet, spacingRep, cutBox, fillableColumnKeys);
+	map<long, vector<size_t> > byCol;
+	for (size_t i = 0; i < cands.size(); ++i) {
+		const double cx = (cands[i].box.llx + cands[i].box.urx) * 0.5;
+		byCol[llround(cx * 1000.0)].push_back(i);
+	}
 
-	const size_t viaRowStride = deriveViaRowStride(netOrder, candidatesByNet, log);
+	vector<FilteredViaCut> out;
+	out.reserve(cands.size() / stride + 1);
 
+	size_t rank = 0;
+	for (map<long, vector<size_t> >::iterator it = byCol.begin(); it != byCol.end(); ++it, ++rank) {
+		vector<size_t> &idxs = it->second;
+		sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+			return (cands[a].box.lly + cands[a].box.ury) < (cands[b].box.lly + cands[b].box.ury);
+		});
+		const size_t phase = rank % stride;
+		for (size_t pos = 0; pos < idxs.size(); ++pos)
+			if (pos % stride == phase)
+				out.push_back(cands[idxs[pos]]);
+	}
+
+	cands.swap(out);
+}
+
+
+////////////////////////////////////////////////
+//// viaCutTileKey — 2D tile id (floor(cx/W), floor(cy/H)) for a cut center.
+////////////////////////////////////////////////
+static pair<long, long>
+viaCutTileKey(const FilteredViaCut &cut)
+{
+	const double cx = (cut.box.llx + cut.box.urx) * 0.5;
+	const double cy = (cut.box.lly + cut.box.ury) * 0.5;
+	return make_pair(static_cast<long>(floor(cx / VIA_FILL_TILE_WIDTH_UM)),
+	                 static_cast<long>(floor(cy / VIA_FILL_TILE_HEIGHT_UM)));
+}
+
+
+////////////////////////////////////////////////
+//// waterFillSparseFilterByNet — homogeneous round-robin greedy. Candidates are split into 2D tiles
+//// (VIA_FILL_TILE_WIDTH_UM x VIA_FILL_TILE_HEIGHT_UM); each tile is filled with a lagging-net
+//// round-robin using PER-TILE counts, so GND/VDD stay balanced in every tile (no tile hogged by one
+//// net, no solid single-net blocks). Per-net queues sorted by center-y then center-x. Spacing uses
+//// directional H/V plus corner gap for diagonals (bv0), vs kept cuts (all nets) and existing_bv0.
+////////////////////////////////////////////////
+static void
+waterFillSparseFilterByNet(const vector<string> &netOrder, const ViaNetFilteredBuckets &candidatesByNet, const vector<Bbox> &fixedViaObstacles, vector<FilteredViaCut> &keptOut, map<string, size_t> &placedByNet, size_t rowStride, ostream &log)
+{
 	keptOut.clear();
 	placedByNet.clear();
 
-	for (size_t i = 0; i < netOrder.size(); ++i)
+	const size_t N = netOrder.size();
+	for (size_t i = 0; i < N; ++i)
 		placedByNet[netOrder[i]] = 0;
 
 	size_t totalCandidates = 0;
 	double minSpacingSeen = -1.0;
 	double maxSpacingSeen = -1.0;
-	for (size_t n = 0; n < netOrder.size(); ++n) {
-		const vector<FilteredViaCut> &cands = candidatesByNet.at(netOrder[n]);
-		totalCandidates += cands.size();
-		for (size_t i = 0; i < cands.size(); ++i) {
-			minSpacingSeen = (minSpacingSeen < 0.0) ? cands[i].min_spacing_um : min(minSpacingSeen, cands[i].min_spacing_um);
-			maxSpacingSeen = max(maxSpacingSeen, cands[i].min_spacing_um);
+
+	// Per net: candidates bucketed by 2D tile, each tile's list Y-then-X sorted.
+	typedef pair<long, long> TileKey;
+	vector<map<TileKey, vector<FilteredViaCut> > > byTile(N);
+	set<TileKey> tileIds;
+
+	for (size_t n = 0; n < N; ++n) {
+		vector<FilteredViaCut> q = candidatesByNet.at(netOrder[n]);
+		totalCandidates += q.size();
+		// column-major so every via column gets a staggered set of cuts (no whole column skipped)
+		sort(q.begin(), q.end(), filteredViaCutLessByXThenY);
+		// optional per-column row thinning for a more uniform mesh (VIA_FILL_ROW_STRIDE)
+		applyColumnRowStride(q, rowStride);
+
+		for (size_t i = 0; i < q.size(); ++i) {
+			minSpacingSeen = (minSpacingSeen < 0.0) ? q[i].min_spacing_um : min(minSpacingSeen, q[i].min_spacing_um);
+			maxSpacingSeen = max(maxSpacingSeen, q[i].min_spacing_um);
+
+			const TileKey tk = viaCutTileKey(q[i]);
+			byTile[n][tk].push_back(q[i]);
+			tileIds.insert(tk);
 		}
 	}
 
-	// Staggered pattern pre-select: per net, group cuts by column (center-x), sort each column by y,
-	// keep every viaRowStride-th candidate row at the net's phase, and enforce physical center-y gap.
-	double reqDxCol = 0.0;
-	double reqDyCol = 0.0;
-	orientedSpacingReqDxDy(spacingRep, spacingRep, cutBox, reqDxCol, reqDyCol);
-	const double minRowCenterGapUm = (cutBox.ury - cutBox.lly) + reqDyCol;
+	// Fill each tile; within a tile balance nets by per-tile placed count.
+	for (set<TileKey>::const_iterator tit = tileIds.begin(); tit != tileIds.end(); ++tit) {
+		const TileKey tile = *tit;
 
-	vector<NetBox> patternKept;
-	for (size_t n = 0; n < netOrder.size(); ++n) {
-		const vector<FilteredViaCut> &cands = candidatesByNet.at(netOrder[n]);
+		vector<size_t> nextIdx(N, 0);
+		vector<size_t> placedInTile(N, 0);
 
-		map<long, vector<FilteredViaCut> > byColumn;
-		for (size_t i = 0; i < cands.size(); ++i)
-			byColumn[viaColumnKey(cands[i].box)].push_back(cands[i]);
+		vector<size_t> netIdx(N);
+		for (size_t i = 0; i < N; ++i)
+			netIdx[i] = i;
 
-		const size_t phase = n % viaRowStride;
-		for (map<long, vector<FilteredViaCut> >::iterator it = byColumn.begin(); it != byColumn.end(); ++it) {
-			if (!fillableColumnKeys.empty() && fillableColumnKeys.find(it->first) == fillableColumnKeys.end())
-				continue;
+		bool progress = true;
+		while (progress) {
+			progress = false;
 
-			sort(it->second.begin(), it->second.end(), filteredViaCutLessByY);
-			double lastKeptCy = -1e30;
-			for (size_t r = 0; r < it->second.size(); ++r) {
-				if (r % viaRowStride != phase)
+			// lagging net (fewest placed in this tile) first
+			sort(netIdx.begin(), netIdx.end(), [&](size_t a, size_t b) {
+				return placedInTile[a] < placedInTile[b];
+			});
+
+			for (size_t k = 0; k < netIdx.size(); ++k) {
+				const size_t n = netIdx[k];
+
+				map<TileKey, vector<FilteredViaCut> >::const_iterator lb = byTile[n].find(tile);
+				if (lb == byTile[n].end())
 					continue;
+				const vector<FilteredViaCut> &lst = lb->second;
 
-				const double cy = (it->second[r].box.lly + it->second[r].box.ury) * 0.5;
-				if (cy - lastKeptCy + VIA_SPACING_GAP_TOL_UM < minRowCenterGapUm)
-					continue;
-
-				lastKeptCy = cy;
-				NetBox nb;
-				nb.cut = it->second[r];
-				nb.netIdx = n;
-				patternKept.push_back(nb);
+				while (nextIdx[n] < lst.size()) {
+					const FilteredViaCut &candidate = lst[nextIdx[n]++];
+					if (filteredViaCutSpacingOk(candidate, keptOut, fixedViaObstacles)) {
+						keptOut.push_back(candidate);
+						placedByNet[netOrder[n]]++;
+						placedInTile[n]++;
+						progress = true;
+						break;
+					}
+				}
 			}
 		}
 	}
 
-	sort(patternKept.begin(), patternKept.end(), netBoxLessByYThenX);
-
-	// Legality backstop: keep a pattern cut only if it clears directional H/V/corner spacing.
-	for (size_t i = 0; i < patternKept.size(); ++i) {
-		if (filteredViaCutSpacingOk(patternKept[i].cut, keptOut, fixedViaObstacles)) {
-			keptOut.push_back(patternKept[i].cut);
-			placedByNet[netOrder[patternKept[i].netIdx]]++;
-		}
-	}
-
 	log << "-I- waterFillSparseFilterByNet: kept=" << keptOut.size()
-	    << " of " << totalCandidates << " stride=" << viaRowStride
-	    << " spacingUm=" << fixed << setprecision(4)
-	    << minSpacingSeen << ".." << maxSpacingSeen << " (max H/V/corner summary)\n";
+	    << " of " << totalCandidates << " (per-tile balanced round-robin, tileUm="
+	    << fixed << setprecision(2) << VIA_FILL_TILE_WIDTH_UM << "x" << VIA_FILL_TILE_HEIGHT_UM
+	    << ", rowStride=" << rowStride
+	    << ", directional+corner spacing) spacingUm=" << setprecision(4)
+	    << minSpacingSeen << ".." << maxSpacingSeen << "\n";
 
 	for (size_t i = 0; i < netOrder.size(); ++i)
 		log << "-I-   placed net=" << netOrder[i] << " count=" << placedByNet[netOrder[i]] << "\n";
@@ -1893,28 +1464,64 @@ waterFillSparseFilterByNet(const vector<string> &netOrder, const ViaNetFilteredB
 }
 
 
+
+
+
+
+
+
+
+
+
+////////////////////////////////////////////////
+//// logPlacedViaCutBbox — verbose dump of one placed cut (um bbox + center).
+////////////////////////////////////////////////
+static void
+logPlacedViaCutBbox(const string &viaName, size_t index, const FilteredViaCut &cut, ostream &log)
+{
+	const Bbox &box = cut.box;
+	const double cx = (box.llx + box.urx) * 0.5;
+	const double cy = (box.lly + box.ury) * 0.5;
+	const double w = box.urx - box.llx;
+	const double h = box.ury - box.lly;
+
+	log << "-I-     [" << index << "] net=" << cut.net
+	    << " ll=(" << fixed << setprecision(4) << box.llx << "," << box.lly << ")"
+	    << " ur=(" << box.urx << "," << box.ury << ")"
+	    << " center=(" << cx << "," << cy << ")"
+	    << " size=" << w << "x" << h << " um"
+	    << " via=" << viaName << "\n";
+}
+
+
 ////////////////////////////////////////////////
 //// placeKeptViaCuts — PLACE: oaRect::create for each kept cut bbox (um → DBU).
+//// Verbose: log each placed cut bbox (um) after successful oaRect::create.
 ////////////////////////////////////////////////
 static size_t
-placeKeptViaCuts(oaBlock *viaContainer, oaLayerNum layerNum, oaPurposeNum purposeNum, oaUInt4 dbuPerUU, const string &viaName, const vector<Bbox> &keptCandidates, ostream &log)
+placeKeptViaCuts(oaBlock *viaContainer, oaLayerNum layerNum, oaPurposeNum purposeNum, oaUInt4 dbuPerUU, const string &viaName, const vector<FilteredViaCut> &keptCandidates, vector<PlacedViaRect> &placedOut, bool verbose, ostream &log)
 {
 	size_t placedCount = 0;
 
-	for (size_t i = 0; i < keptCandidates.size(); ++i) {
-		const Bbox &viaCut = keptCandidates[i];
+	if (verbose && !keptCandidates.empty())
+		log << "-I- placeKeptViaCuts verbose: via=" << viaName << " cut coordinates (um):\n";
 
-		oaCoord llx_dbu = umToDbu(viaCut.llx, dbuPerUU);
-		oaCoord lly_dbu = umToDbu(viaCut.lly, dbuPerUU);
-		oaCoord urx_dbu = umToDbu(viaCut.urx, dbuPerUU);
-		oaCoord ury_dbu = umToDbu(viaCut.ury, dbuPerUU);
+	for (size_t i = 0; i < keptCandidates.size(); ++i) {
+		const Bbox &viaCut = keptCandidates[i].box;
+
+		oaCoord llx_dbu = static_cast<oaCoord>(llround(viaCut.llx * static_cast<double>(dbuPerUU)));
+		oaCoord lly_dbu = static_cast<oaCoord>(llround(viaCut.lly * static_cast<double>(dbuPerUU)));
+		oaCoord urx_dbu = static_cast<oaCoord>(llround(viaCut.urx * static_cast<double>(dbuPerUU)));
+		oaCoord ury_dbu = static_cast<oaCoord>(llround(viaCut.ury * static_cast<double>(dbuPerUU)));
 
 		try {
 			oaRect::create(viaContainer, layerNum, purposeNum, oaBox(llx_dbu, lly_dbu, urx_dbu, ury_dbu));
 			placedCount++;
+			placedOut.push_back(PlacedViaRect{viaName, keptCandidates[i].net, viaCut});
+			if (verbose)
+				logPlacedViaCutBbox(viaName, placedCount - 1, keptCandidates[i], log);
 		} catch (oaException &ex) {
-			(void)ex;
-			log << "-W- placeKeptViaCuts: via=" << viaName << " [" << i << "] oaRect::create failed\n";
+			log << "-W- placeKeptViaCuts: via=" << viaName << " [" << i << "] oaRect::create failed: " << ex.getMsg() << "\n";
 		}
 	}
 
@@ -1926,12 +1533,97 @@ placeKeptViaCuts(oaBlock *viaContainer, oaLayerNum layerNum, oaPurposeNum purpos
 
 
 ////////////////////////////////////////////////
+//// writeAddedViasErr — dump all created via cuts to a Calibre-RDB-style .rdb file (bboxes in DBU).
+//// Header: "<cell> <precision(dbuPerUU)>". One rule block per via+net (e.g. rule_bv0_GND, rule_bv0_VDD),
+//// in selectedVias order then first-seen net order. Matches calviainsert via_ratio.rdb layout:
+////   rule_<viaName>_<net>
+////   <n> <n> 1 <date>
+////   IL: <viaName>_<net>
+////   p 1 4
+////   CN <cell> 1 0 0 1 0 0 1                (placement record, once after first result)
+////   <llx lly> / <urx lly> / <urx ury> / <llx ury>   (CCW rectangle, DBU)
+////   p 2 4 / <4 vertices> ...
+////////////////////////////////////////////////
+static void
+writeAddedViasErr(const string &errPath, const string &cell, oaUInt4 dbuPerUU, const vector<string> &selectedVias, const vector<PlacedViaRect> &placed, ostream &log)
+{
+	ofstream fout(errPath.c_str());
+	if (!fout) {
+		log << "-W- writeAddedViasErr: cannot open " << errPath << " for write\n";
+		return;
+	}
+
+	char datebuf[64];
+	time_t now = time(NULL);
+	struct tm *lt = localtime(&now);
+	strftime(datebuf, sizeof(datebuf), "%b %e %H:%M:%S %Y", lt);
+
+	fout << cell << " " << dbuPerUU << "\n";
+
+	size_t totalWritten = 0;
+
+	// pre-bucket placed rects by (via_name, net) — avoids O(N²) scan per via+net pair
+	typedef pair<string, string> ViaNetKey;
+	map<ViaNetKey, vector<const Bbox *> > placedByViaNet;
+	map<string, vector<string> > netOrderByVia;
+	for (size_t i = 0; i < placed.size(); ++i) {
+		const ViaNetKey key(placed[i].via_name, placed[i].net);
+		if (placedByViaNet.find(key) == placedByViaNet.end())
+			netOrderByVia[placed[i].via_name].push_back(placed[i].net);
+		placedByViaNet[key].push_back(&placed[i].box);
+	}
+
+	for (size_t vi = 0; vi < selectedVias.size(); ++vi) {
+		const string &viaName = selectedVias[vi];
+
+		const vector<string> &nets = netOrderByVia[viaName];
+
+		for (size_t ni = 0; ni < nets.size(); ++ni) {
+			const string &net = nets[ni];
+
+			const vector<const Bbox *> &boxes = placedByViaNet[ViaNetKey(viaName, net)];
+
+			if (boxes.empty())
+				continue;
+
+			const string checkName = viaName + "_" + net;
+			fout << "rule_" << checkName << "\n";
+			fout << boxes.size() << " " << boxes.size() << " 1 " << datebuf << "\n";
+			fout << "IL: " << checkName << "\n";
+
+			for (size_t i = 0; i < boxes.size(); ++i) {
+				const Bbox &b = *boxes[i];
+				const long long llx = llround(b.llx * static_cast<double>(dbuPerUU));
+				const long long lly = llround(b.lly * static_cast<double>(dbuPerUU));
+				const long long urx = llround(b.urx * static_cast<double>(dbuPerUU));
+				const long long ury = llround(b.ury * static_cast<double>(dbuPerUU));
+
+				fout << "p " << (i + 1) << " 4\n";
+				if (i == 0)
+					fout << "CN " << cell << " 1 0 0 1 0 0 1\n";
+				fout << llx << " " << lly << "\n";
+				fout << urx << " " << lly << "\n";
+				fout << urx << " " << ury << "\n";
+				fout << llx << " " << ury << "\n";
+			}
+
+			totalWritten += boxes.size();
+		}
+	}
+
+	fout.close();
+
+	log << "-I- writeAddedViasErr: wrote " << totalWritten << " added-via rect(s) to " << errPath << "\n\n";
+}
+
+
+////////////////////////////////////////////////
 //// fillViasNetsContainerMain — generateViasAndPlaceMain-style OA open/close
 //// Only opens vias_container_cell in write mode, saves, and closes.
 //// No top-level cell open/insert here.
 ////////////////////////////////////////////////
 static int
-fillViasNetsContainerMain(const string &cellName, const string &libName, const string &nets, const string &select_cds_vias, const string &vias_container_cell, const CutClassSpacingByVia &cutClassSpacingByVia, const vector<AvailableViaIntersectionGroup> &viaIntersectionGroups, const vector<ExistingViaGroup> &existingViaGroups, ostream &log)
+fillViasNetsContainerMain(const string &cellName, const string &libName, const string &nets, const string &select_cds_vias, const string &vias_container_cell, const CutClassSpacingByVia &cutClassSpacingByVia, const vector<AvailableViaIntersectionGroup> &viaIntersectionGroups, const vector<ExistingViaGroup> &existingViaGroups, const string &added_vias_err, size_t rowStride, bool verbose, ostream &log)
 {
 	vector<string> configuredNets;
 	parseCommaSeparatedNets(nets, configuredNets);
@@ -1944,6 +1636,8 @@ fillViasNetsContainerMain(const string &cellName, const string &libName, const s
 
 	vector<string> selectedVias;
 	parseCommaSeparatedNets(select_cds_vias, selectedVias);
+
+	vector<PlacedViaRect> placedRects;
 
 	for (size_t vi = 0; vi < selectedVias.size(); ++vi) {
 		const string &viaName = selectedVias[vi];
@@ -1971,35 +1665,20 @@ fillViasNetsContainerMain(const string &cellName, const string &libName, const s
 		buildNetOrderForWaterFill(configuredNets, filteredByNet, netOrder);
 
 		vector<Bbox> fixedViaObstacles;
-		// ICV available-intersection positions for bv0 are pre-validated placements;
-		// loading existing_bv0 as obstacles blocks all candidates due to tight column pitch.
-		if (viaName != "bv0")
-			collectExistingBoxesForVia(viaName, existingViaGroups, fixedViaObstacles);
-		{
-			vector<Bbox> layoutObstacles;
-			collectExistingViaRectsFromTopCell(libName, cellName, layerNum, purposeNum, dbuPerUU, layoutObstacles, log);
-			fixedViaObstacles.insert(fixedViaObstacles.end(), layoutObstacles.begin(), layoutObstacles.end());
-		}
+		collectExistingBoxesForVia(viaName, existingViaGroups, fixedViaObstacles);
 
 		vector<FilteredViaCut> keptFiltered;
 		map<string, size_t> placedByNet;
-		waterFillSparseFilterByNet(netOrder, filteredByNet, fixedViaObstacles, keptFiltered, placedByNet, log);
+		waterFillSparseFilterByNet(netOrder, filteredByNet, fixedViaObstacles, keptFiltered, placedByNet, rowStride, log);
 
-		vector<Bbox> keptCandidates;
-		keptCandidates.reserve(keptFiltered.size());
-		for (size_t ki = 0; ki < keptFiltered.size(); ++ki)
-			keptCandidates.push_back(keptFiltered[ki].box);
-
-		placeKeptViaCuts(viaContainer, layerNum, purposeNum, dbuPerUU, viaName, keptCandidates, log);
+		placeKeptViaCuts(viaContainer, layerNum, purposeNum, dbuPerUU, viaName, keptFiltered, placedRects, verbose, log);
 	}
+
+	if (!added_vias_err.empty())
+		writeAddedViasErr(added_vias_err, cellName, dbuPerUU, selectedVias, placedRects, log);
 
 	log << "opened via container " << libName << "/" << vias_container_cell << "\n\n";
-	try {
-		generated_cvId->save();
-	} catch (...) {
-		generated_cvId->close();
-		throw;
-	}
+	generated_cvId->save();
 	generated_cvId->close();
 	log << "closed via container " << vias_container_cell << "\n\n";
 
@@ -2023,7 +1702,8 @@ Usage(const char *argv0)
 	cerr << "  -B, --vias_container_cell    vias container cell name" << endl;
 	cerr << "  -E, --icv_layout_errors      path to <cell>.LAYOUT_ERRORS for the net" << endl;
 	cerr << "  -G, --vias_sizes_info  vias_cutclass_spacing.csv (viaName cutClassName cutWidth cutHeight fixedOri minSpaceH/V/Corner … group notes)" << endl;
-	cerr << "  -v, --verbose                verbose enclosure report load (log per via_layer)" << endl;
+	cerr << "  -R, --row_stride             per-column row stride (default 1 = dense; N keeps every Nth row per column, staggered)" << endl;
+	cerr << "  -v, --verbose                verbose CSV load + placed cut bbox coordinates (um) in log" << endl;
 	cerr << "  -h, --help" << endl;
 	cerr << "  log: WSAREA/<progname>_<net>.log (WSAREA required)" << endl;
 }
@@ -2051,7 +1731,7 @@ enum ParseArgsStatus {
 };
 
 static int
-parseArgs(int argc, char *argv[], string &run_area, string &cell, string &dst_lib, string &nets, string &select_cds_vias, string &vias_container_cell, string &icv_layout_errors, string &vias_sizes_info, bool &verbose)
+parseArgs(int argc, char *argv[], string &run_area, string &cell, string &dst_lib, string &nets, string &select_cds_vias, string &vias_container_cell, string &icv_layout_errors, string &vias_sizes_info, size_t &rowStride, bool &verbose)
 {
 	static struct option long_options[] = {
 		{"help",                  no_argument,       0, 'h'},
@@ -2063,6 +1743,7 @@ parseArgs(int argc, char *argv[], string &run_area, string &cell, string &dst_li
 		{"vias_container_cell",   required_argument, 0, 'B'},
 		{"icv_layout_errors",     required_argument, 0, 'E'},
 		{"vias_sizes_info", required_argument, 0, 'G'},
+		{"row_stride",            required_argument, 0, 'R'},
 		{"verbose",               no_argument,       0, 'v'},
 		{0, 0, 0, 0}
 	};
@@ -2070,7 +1751,7 @@ parseArgs(int argc, char *argv[], string &run_area, string &cell, string &dst_li
 	int c;
 	int option_index = 0;
 
-	while ((c = getopt_long(argc, argv, "hA:C:L:N:S:B:E:G:v", long_options, &option_index)) != -1) {
+	while ((c = getopt_long(argc, argv, "hA:C:L:N:S:B:E:G:R:v", long_options, &option_index)) != -1) {
 		switch (c) {
 		case 0:
 			break;
@@ -2101,6 +1782,11 @@ parseArgs(int argc, char *argv[], string &run_area, string &cell, string &dst_li
 		case 'G':
 			vias_sizes_info = string(optarg);
 			break;
+		case 'R': {
+			const long v = atol(optarg);
+			rowStride = (v >= 1) ? static_cast<size_t>(v) : 1;
+			break;
+		}
 		case 'v':
 			verbose = true;
 			break;
@@ -2166,7 +1852,7 @@ parseViaCandidateHeader(const string &line, string &net, string &via, string &lo
 	char up[64];
 
 	// net#<net>#<via>#<lowerMetal>#<upperMetals>  e.g. net#GND#bv0#BM0#BM1
-	if (sscanf(line.c_str() + 4, "%255[^#]#%63[^#]#%63[^#]#%63[^#]", n, v, lo, up) != 4)
+	if (sscanf(line.c_str() + 4, "%255[^#]#%63[^#]#%63[^#]#%63s", n, v, lo, up) != 4)
 		return false;
 
 	net          = n;
@@ -2187,6 +1873,9 @@ parseLayoutErrorBboxRow(const string &line, double &llx, double &lly, double &ur
 	char cell[256];
 
 	if (sscanf(line.c_str(), "%255s (%lf, %lf) (%lf, %lf)", cell, &llx, &lly, &urx, &ury) != 5)
+		return false;
+
+	if (llx > urx || lly > ury)
 		return false;
 
 	return true;
@@ -2373,7 +2062,7 @@ parseIcvLayoutErrorsExistingVias(const string &icv_layout_errors, vector<Existin
 //// loadInfoAndFillContainer — load vias_sizes_info, then fill via container. 1 on failure.
 ////////////////////////////////////////////////
 static int
-loadInfoAndFillContainer(const string &cell, const string &dst_lib, const string &nets, const string &select_cds_vias, const string &vias_container_cell, const string &icv_layout_errors, const string &vias_sizes_info, bool verbose, ostream &log)
+loadInfoAndFillContainer(const string &cell, const string &dst_lib, const string &nets, const string &select_cds_vias, const string &vias_container_cell, const string &icv_layout_errors, const string &vias_sizes_info, size_t rowStride, bool verbose, ostream &log)
 {
 	CutClassSpacingByVia cutClassSpacingByVia;
 	if (loadAllViaCutClassSpacing(vias_sizes_info, cutClassSpacingByVia, verbose, log) != 0)
@@ -2389,7 +2078,14 @@ loadInfoAndFillContainer(const string &cell, const string &dst_lib, const string
 	if (parseIcvLayoutErrorsExistingVias(icv_layout_errors, existingViaGroups, log) != 0)
 		return 1;
 
-	if (fillViasNetsContainerMain(cell, dst_lib, nets, select_cds_vias, vias_container_cell, cutClassSpacingByVia, viaIntersectionGroups, existingViaGroups, log) != 0)
+	// added-vias .rdb path: <dir of LAYOUT_ERRORS>/<cell>_added_vias.rdb
+	string errDir = ".";
+	const size_t slashPos = icv_layout_errors.find_last_of('/');
+	if (slashPos != string::npos)
+		errDir = icv_layout_errors.substr(0, slashPos);
+	const string added_vias_err = errDir + "/" + cell + "_added_vias.rdb";
+
+	if (fillViasNetsContainerMain(cell, dst_lib, nets, select_cds_vias, vias_container_cell, cutClassSpacingByVia, viaIntersectionGroups, existingViaGroups, added_vias_err, rowStride, verbose, log) != 0)
 		return 1;
 
 	return 0;
@@ -2405,13 +2101,14 @@ main(int argc, char *argv[])
 	string run_area, cell, dst_lib, nets, select_cds_vias, vias_container_cell, icv_layout_errors, vias_sizes_info, wsArea, logFile;
 
 	bool verbose = false;
+	size_t rowStride = 1;
 
 	if (argc <= 1) {
 		Usage(argv[0]);
 		return 1;
 	}
 
-	if (parseArgs(argc, argv, run_area, cell, dst_lib, nets, select_cds_vias, vias_container_cell, icv_layout_errors, vias_sizes_info, verbose) == PARSE_ARGS_HELP) {
+	if (parseArgs(argc, argv, run_area, cell, dst_lib, nets, select_cds_vias, vias_container_cell, icv_layout_errors, vias_sizes_info, rowStride, verbose) == PARSE_ARGS_HELP) {
 		return 0;
 	}
 
@@ -2422,7 +2119,8 @@ main(int argc, char *argv[])
 		return 1;
 	}
 
-	wsArea = getenv("WSAREA") ? getenv("WSAREA") : "";
+	const char *wsAreaEnv = getenv("WSAREA");
+	wsArea = wsAreaEnv ? wsAreaEnv : "";
 
 	if (wsArea.empty()) {
 		cerr << "-E- environment variable WSAREA is not set" << endl;
@@ -2438,7 +2136,7 @@ main(int argc, char *argv[])
 
 	initOaAndLibs(wsArea, log);
 
-	if (loadInfoAndFillContainer(cell, dst_lib, nets, select_cds_vias, vias_container_cell, icv_layout_errors, vias_sizes_info, verbose, log) != 0)
+	if (loadInfoAndFillContainer(cell, dst_lib, nets, select_cds_vias, vias_container_cell, icv_layout_errors, vias_sizes_info, rowStride, verbose, log) != 0)
 		return 1;
 
 	cout << "see logfile " << logFile << endl << endl;

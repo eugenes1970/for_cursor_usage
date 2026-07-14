@@ -46,6 +46,12 @@ struct TeeBuf : public streambuf {
 		return ch;
 	}
 
+	streamsize xsputn(const char *s, streamsize n) {
+		const streamsize wa = a->sputn(s, n);
+		const streamsize wb = b->sputn(s, n);
+		return min(wa, wb);
+	}
+
 	int sync() {
 		if (a->pubsync() == 0 && b->pubsync() == 0)
 			return 0;
@@ -500,7 +506,7 @@ getViaContainerTopBlock(oaDesign *generated_cvId, oaBlock *&viaContainer, oaUInt
 		try {
 			viaContainer = oaBlock::create(generated_cvId);
 		} catch (oaException &ex) {
-			(void)ex;
+			log << "-E- getViaContainerTopBlock: oaBlock::create failed: " << ex.getMsg() << "\n";
 			viaContainer = NULL;
 		}
 	}
@@ -874,10 +880,10 @@ openOaDesignWrite(const oaScalarName &libOaName, const oaScalarName &cellOaName,
 	try {
 		d = oaDesign::open(libOaName, cellOaName, viewOaName, maskLayoutVt, 'w');
 	} catch (oaCompatibilityError &ex) {
-		(void)ex;
+		cerr << "-W- openOaDesignWrite: compatibility error: " << ex.getMsg() << "\n";
 		d = NULL;
 	} catch (oaException &excp) {
-		(void)excp;
+		cerr << "-W- openOaDesignWrite: OA exception: " << excp.getMsg() << "\n";
 		d = NULL;
 	}
 	return d;
@@ -1418,10 +1424,9 @@ waterFillSparseFilterByNet(const vector<string> &netOrder, const ViaNetFilteredB
 			progress = false;
 
 			// lagging net (fewest placed in this tile) first
-			for (size_t k = 0; k < netIdx.size(); ++k)
-				for (size_t j = k + 1; j < netIdx.size(); ++j)
-					if (placedInTile[netIdx[j]] < placedInTile[netIdx[k]])
-						swap(netIdx[k], netIdx[j]);
+			sort(netIdx.begin(), netIdx.end(), [&](size_t a, size_t b) {
+				return placedInTile[a] < placedInTile[b];
+			});
 
 			for (size_t k = 0; k < netIdx.size(); ++k) {
 				const size_t n = netIdx[k];
@@ -1516,8 +1521,7 @@ placeKeptViaCuts(oaBlock *viaContainer, oaLayerNum layerNum, oaPurposeNum purpos
 			if (verbose)
 				logPlacedViaCutBbox(viaName, placedCount - 1, keptCandidates[i], log);
 		} catch (oaException &ex) {
-			(void)ex;
-			log << "-W- placeKeptViaCuts: via=" << viaName << " [" << i << "] oaRect::create failed\n";
+			log << "-W- placeKeptViaCuts: via=" << viaName << " [" << i << "] oaRect::create failed: " << ex.getMsg() << "\n";
 		}
 	}
 
@@ -1558,25 +1562,26 @@ writeAddedViasErr(const string &errPath, const string &cell, oaUInt4 dbuPerUU, c
 
 	size_t totalWritten = 0;
 
+	// pre-bucket placed rects by (via_name, net) — avoids O(N²) scan per via+net pair
+	typedef pair<string, string> ViaNetKey;
+	map<ViaNetKey, vector<const Bbox *> > placedByViaNet;
+	map<string, vector<string> > netOrderByVia;
+	for (size_t i = 0; i < placed.size(); ++i) {
+		const ViaNetKey key(placed[i].via_name, placed[i].net);
+		if (placedByViaNet.find(key) == placedByViaNet.end())
+			netOrderByVia[placed[i].via_name].push_back(placed[i].net);
+		placedByViaNet[key].push_back(&placed[i].box);
+	}
+
 	for (size_t vi = 0; vi < selectedVias.size(); ++vi) {
 		const string &viaName = selectedVias[vi];
 
-		// distinct nets for this via, in first-seen placement order
-		vector<string> nets;
-		for (size_t i = 0; i < placed.size(); ++i) {
-			if (placed[i].via_name != viaName)
-				continue;
-			if (find(nets.begin(), nets.end(), placed[i].net) == nets.end())
-				nets.push_back(placed[i].net);
-		}
+		const vector<string> &nets = netOrderByVia[viaName];
 
 		for (size_t ni = 0; ni < nets.size(); ++ni) {
 			const string &net = nets[ni];
 
-			vector<const Bbox *> boxes;
-			for (size_t i = 0; i < placed.size(); ++i)
-				if (placed[i].via_name == viaName && placed[i].net == net)
-					boxes.push_back(&placed[i].box);
+			const vector<const Bbox *> &boxes = placedByViaNet[ViaNetKey(viaName, net)];
 
 			if (boxes.empty())
 				continue;
@@ -1870,6 +1875,9 @@ parseLayoutErrorBboxRow(const string &line, double &llx, double &lly, double &ur
 	if (sscanf(line.c_str(), "%255s (%lf, %lf) (%lf, %lf)", cell, &llx, &lly, &urx, &ury) != 5)
 		return false;
 
+	if (llx > urx || lly > ury)
+		return false;
+
 	return true;
 }
 
@@ -2111,7 +2119,8 @@ main(int argc, char *argv[])
 		return 1;
 	}
 
-	wsArea = getenv("WSAREA") ? getenv("WSAREA") : "";
+	const char *wsAreaEnv = getenv("WSAREA");
+	wsArea = wsAreaEnv ? wsAreaEnv : "";
 
 	if (wsArea.empty()) {
 		cerr << "-E- environment variable WSAREA is not set" << endl;
