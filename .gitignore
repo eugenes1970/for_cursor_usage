@@ -1,0 +1,59 @@
+# Compiled object files
+*.o
+*.obj
+*.lo
+*.slo
+*.ko
+
+# Precompiled headers
+*.gch
+*.pch
+
+# Libraries
+*.a
+*.la
+*.lai
+*.so
+*.so.*
+*.dylib
+*.dll
+
+# Executables
+*.exe
+*.out
+*.app
+
+# Backup / temporary files
+*.bak
+*.bak.*
+*.orig
+*.tmp
+*.swp
+*~
+
+# NFS temporary/lock files
+.nfs*
+
+# Build output directories
+build/
+bin/
+obj/
+
+# Editor / IDE
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Compiled binaries without extension (this project)
+/EScontainers
+/genHier
+/genHierDevs
+/getHierInstances
+/mclick_sa
+/parse_via_ratio_rdb
+/MHgetCsetsFromCell
+/SPcdsLibDebug
+/SPgetHierMasters
